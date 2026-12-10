@@ -33,7 +33,7 @@ service cloud.firestore {
     function solicitudNuevaValida(datos, id) {
       return datos.keys().hasOnly([
           'codigo', 'userRef', 'servicioRef', 'servicioId', 'tipoInmueble',
-          'areaCantidad', 'direccion', 'detalles', 'fotos', 'cupoId',
+          'areaCantidad', 'direccion', 'detalles', 'fotos', 'fotosPropietario', 'cupoId',
           'fechaPreferida', 'franja', 'estado', 'creadaEn'
         ])
         && id.matches('^[A-Za-z0-9]{20}$')
@@ -48,6 +48,11 @@ service cloud.firestore {
         && datos.direccion is string && datos.direccion.matches('.*\\S.*')
         && datos.get('detalles', '') is string
         && datos.get('fotos', []) is list && datos.get('fotos', []).size() <= 5
+        && datos.get('fotos', []).toSet().hasOnly(['1', '2', '3', '4', '5'])
+        && datos.get('fotos', []).toSet().size() == datos.get('fotos', []).size()
+        && (datos.get('fotos', []).size() == 0
+          ? !('fotosPropietario' in datos)
+          : datos.fotosPropietario == request.auth.uid)
         && datos.fechaPreferida is timestamp
         && datos.franja in ['manana', 'tarde']
         && servicioDisponible(datos)
@@ -86,6 +91,85 @@ service cloud.firestore {
             && despues.get('motivoRechazo', '').size() <= 500));
     }
 
+    function franjaId(datos) {
+      let diaCostaRica = (datos.fechaPreferida - duration.value(6, 'h')).date();
+      return string(diaCostaRica.toMillis()) + '-' + datos.franja;
+    }
+
+    function cambioCitaValido(antes, despues) {
+      let camposEquipo = ['cuadrillaId', 'cuadrillaNombre', 'cuadrillaEncargado',
+        'cuadrillaTecnicos', 'cuadrillaPlaca', 'asignadaEn'];
+      return antes.estado == 'Confirmada'
+        && antes.fechaPreferida is timestamp
+        && request.time <= antes.fechaPreferida - duration.value(24, 'h')
+        && despues.gestionadaEn == request.time
+        && !despues.keys().hasAny(camposEquipo)
+        && ((
+            despues.estado == 'Cancelada'
+            && despues.diff(antes).affectedKeys().hasOnly(
+              camposEquipo.concat(['estado', 'gestionadaEn']))
+          ) || (
+            despues.estado == 'Confirmada'
+            && despues.diff(antes).affectedKeys().hasOnly(
+              camposEquipo.concat(['fechaPreferida', 'franja', 'cupoId', 'gestionadaEn']))
+            && despues.fechaPreferida is timestamp
+            && despues.franja in ['manana', 'tarde']
+            && despues.cupoId is string
+            && franjaId(antes) != franjaId(despues)
+            && franjaDisponible(despues)
+          ));
+    }
+
+    function reservaLiberada(id, antes) {
+      let equipo = antes.cuadrillaId;
+      let franja = franjaId(antes);
+      let reserva = /databases/$(database)/documents/cuadrillas/$(equipo)/reservas/$(franja);
+      return get(reserva).data.solicitudId == id && !existsAfter(reserva);
+    }
+
+    function asignacionValida(id, antes, despues) {
+      let equipo = /databases/$(database)/documents/cuadrillas/$(despues.cuadrillaId);
+      let franja = franjaId(antes);
+      let reserva = /databases/$(database)/documents/cuadrillas/$(despues.cuadrillaId)/reservas/$(franja);
+      let datosEquipo = get(equipo).data;
+      return antes.estado == 'Confirmada'
+        && !('cuadrillaId' in antes)
+        && despues.diff(antes).affectedKeys().hasOnly([
+          'cuadrillaId', 'cuadrillaNombre', 'cuadrillaEncargado',
+          'cuadrillaTecnicos', 'cuadrillaPlaca', 'asignadaEn'
+        ])
+        && despues.cuadrillaId is string
+        && datosEquipo.activa == true
+        && despues.cuadrillaNombre is string && despues.cuadrillaNombre == datosEquipo.nombre
+        && despues.cuadrillaEncargado is string && despues.cuadrillaEncargado == datosEquipo.encargado
+        && despues.cuadrillaTecnicos is int && despues.cuadrillaTecnicos == datosEquipo.tecnicos
+        && despues.cuadrillaPlaca is string && despues.cuadrillaPlaca == datosEquipo.placa
+        && despues.asignadaEn == request.time
+        && !exists(reserva)
+        && getAfter(reserva).data.solicitudId == id;
+    }
+
+    function finalizacionValida(antes, despues) {
+      return antes.estado in ['Confirmada', 'En proceso']
+        && antes.get('cuadrillaId', '') is string
+        && antes.get('cuadrillaId', '') != ''
+        && antes.fechaPreferida is timestamp
+        && antes.fechaPreferida <= request.time
+        && despues.estado == 'Finalizada'
+        && despues.finalizadaEn == request.time
+        && despues.diff(antes).affectedKeys().hasOnly(['estado', 'finalizadaEn']);
+    }
+
+    function calificacionValida(id, datos) {
+      return datos.keys().hasOnly(['solicitudId', 'estrellas', 'aspectos', 'comentario', 'creadaEn'])
+        && datos.solicitudId == id
+        && datos.estrellas is int && datos.estrellas >= 1 && datos.estrellas <= 5
+        && datos.aspectos is list && datos.aspectos.size() == datos.aspectos.toSet().size()
+        && datos.aspectos.hasOnly(['Puntualidad', 'Amabilidad', 'Calidad', 'Limpieza final', 'Precio'])
+        && datos.comentario is string && datos.comentario.size() <= 500
+        && datos.creadaEn == request.time;
+    }
+
     function perfilValido(datos) {
       return datos.uid is string
         && datos.get('email', '') is string
@@ -119,11 +203,103 @@ service cloud.firestore {
     }
 
     match /servicios/{id} {
+      function textoValido(valor, limite) {
+        return valor is string && valor.size() <= limite && valor.matches('(?s).*\\S.*');
+      }
+
+      function fichaValida(datos) {
+        return textoValido(datos.titulo, 100)
+          && textoValido(datos.descripcion, 1600)
+          && textoValido(datos.duracion, 80)
+          && datos.categoria in ['Limpieza profunda', 'Desinfección',
+            'Cortinas y persianas', 'Pisos', 'Servicios especiales', 'Venta e instalación']
+          && datos.precioBase is number && datos.precioBase > 0
+          && datos.precioBase <= 100000000
+          && datos.entornos is list && datos.entornos.size() > 0
+          && datos.entornos.toSet().hasOnly(['Residencial', 'Comercial', 'Industrial'])
+          && datos.entornos.toSet().size() == datos.entornos.size()
+          && datos.get('unidad', '') is string && datos.get('unidad', '').size() <= 30;
+      }
+
+      function camposEditables() {
+        return ['titulo', 'descripcion', 'duracion', 'categoria',
+          'precioBase', 'entornos', 'unidad'];
+      }
+
       allow read: if request.auth != null && resource.data.activo == true;
+      allow get, list: if esAdministrador();
+      allow create: if esAdministrador()
+        && request.resource.data.keys().hasOnly(camposEditables().concat(['activo', 'inclusiones']))
+        && fichaValida(request.resource.data)
+        && request.resource.data.activo is bool
+        && request.resource.data.get('inclusiones', []) == [];
+      allow update: if esAdministrador() && (
+        (request.resource.data.diff(resource.data).affectedKeys().hasOnly(['activo'])
+          && request.resource.data.activo is bool)
+        || (request.resource.data.diff(resource.data).affectedKeys().hasOnly(camposEditables())
+          && fichaValida(request.resource.data))
+      );
     }
 
     match /disponibilidad/{id} {
       allow read: if request.auth != null;
+    }
+
+    match /cuadrillas/{equipo} {
+      allow read: if esAdministrador();
+
+      match /reservas/{franja} {
+        function liberacionValida() {
+          let id = resource.data.solicitudId;
+          let solicitud = /databases/$(database)/documents/solicitudes/$(id);
+          let antes = get(solicitud).data;
+          let despues = getAfter(solicitud).data;
+          return solicitudPropia(antes)
+            && antes.cuadrillaId == equipo
+            && franjaId(antes) == franja
+            && cambioCitaValido(antes, despues);
+        }
+
+        function solicitudReservadaValida() {
+          let id = request.resource.data.solicitudId;
+          let solicitud = /databases/$(database)/documents/solicitudes/$(id);
+          let antes = get(solicitud).data;
+          let despues = getAfter(solicitud).data;
+          return antes.estado == 'Confirmada'
+            && !('cuadrillaId' in antes)
+            && despues.cuadrillaId == equipo
+            && despues.asignadaEn == request.time
+            && franjaId(antes) == franja;
+        }
+
+        allow get: if esAdministrador();
+        allow create: if esAdministrador()
+          && request.resource.data.keys().hasOnly(['solicitudId'])
+          && request.resource.data.solicitudId is string
+          && solicitudReservadaValida();
+        allow delete: if request.auth != null && liberacionValida();
+      }
+    }
+
+    match /notificaciones/{id} {
+      function datosValidos(datos) {
+        return datos.keys().hasOnly(['usuarioId', 'solicitudId', 'evento', 'leidaEn'])
+          && esPropietario(datos.usuarioId)
+          && datos.solicitudId is string
+          && datos.solicitudId.matches('^[A-Za-z0-9_-]{1,128}$')
+          && datos.evento is string
+          && datos.evento.matches('^(cotizacion|confirmacion|recordatorio_[0-9]{1,16})$')
+          && id == datos.usuarioId + '_' + datos.solicitudId + '_' + datos.evento
+          && datos.leidaEn == request.time
+          && solicitudPropia(get(/databases/$(database)/documents/solicitudes/$(datos.solicitudId)).data);
+      }
+
+      allow get, list: if esPropietario(resource.data.usuarioId);
+      allow create: if datosValidos(request.resource.data);
+      allow update: if esPropietario(resource.data.usuarioId)
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['leidaEn'])
+        && datosValidos(request.resource.data);
+      allow delete: if false;
     }
 
     match /solicitudes/{id} {
@@ -131,9 +307,56 @@ service cloud.firestore {
         && solicitudNuevaValida(request.resource.data, id);
       allow read: if solicitudPropia(resource.data) || esAdministrador();
       allow update: if (esAdministrador()
-          && cotizacionValida(resource.data, request.resource.data))
+          && (cotizacionValida(resource.data, request.resource.data)
+            || finalizacionValida(resource.data, request.resource.data)
+            || asignacionValida(id, resource.data, request.resource.data)))
         || (solicitudPropia(resource.data)
-          && respuestaValida(resource.data, request.resource.data));
+          && (respuestaValida(resource.data, request.resource.data)
+            || (cambioCitaValido(resource.data, request.resource.data)
+              && (!('cuadrillaId' in resource.data) || reservaLiberada(id, resource.data)))));
+    }
+
+    match /calificaciones/{id} {
+      function citaCalificable() {
+        let cita = get(/databases/$(database)/documents/solicitudes/$(id)).data;
+        return solicitudPropia(cita) && cita.estado == 'Finalizada';
+      }
+
+      allow get: if esAdministrador() || citaCalificable();
+      allow list: if esAdministrador();
+      allow create: if citaCalificable() && calificacionValida(id, request.resource.data);
+    }
+
+    match /direcciones/{uid} {
+      function principalValida() {
+        let id = request.resource.data.principalId;
+        return request.resource.data.keys().hasOnly(['principalId'])
+          && id is string && id.matches('^[A-Za-z0-9]{20}$')
+          && existsAfter(/databases/$(database)/documents/direcciones/$(uid)/entradas/$(id));
+      }
+
+      allow get: if esPropietario(uid);
+      allow create, update: if esPropietario(uid) && principalValida();
+
+      match /entradas/{id} {
+        function direccionNuevaValida(datos) {
+          return datos.keys().hasOnly(['nombre', 'provincia', 'canton', 'senas', 'ubicacion', 'creadaEn'])
+            && datos.nombre is string && datos.nombre.size() <= 60 && datos.nombre.matches('.*\\S.*')
+            && datos.provincia is string && datos.provincia.size() <= 80
+            && datos.canton is string && datos.canton.size() <= 80
+            && datos.senas is string && datos.senas.size() <= 500
+            && (datos.get('ubicacion', null) is latlng
+              || (!('ubicacion' in datos)
+                && datos.provincia.matches('.*\\S.*')
+                && datos.canton.matches('.*\\S.*')
+                && datos.senas.matches('.*\\S.*')))
+            && datos.creadaEn == request.time;
+        }
+
+        allow read: if esPropietario(uid);
+        allow create: if esPropietario(uid) && id.matches('^[A-Za-z0-9]{20}$')
+          && direccionNuevaValida(request.resource.data);
+      }
     }
   }
 }

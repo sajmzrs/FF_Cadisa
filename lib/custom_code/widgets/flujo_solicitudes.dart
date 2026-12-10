@@ -5,13 +5,14 @@ import '/flutter_flow/ff_builtin_enums.dart';
 import '/flutter_flow/flutter_flow_theme.dart';
 import '/flutter_flow/flutter_flow_util.dart';
 import '/custom_code/widgets/index.dart'; // Imports other custom widgets
+import '/custom_code/actions/index.dart'; // Imports custom actions
 import 'package:flutter/material.dart' hide RepeatMode;
 // Begin custom widget code
 // DO NOT REMOVE OR MODIFY THE CODE ABOVE!
 
-import 'package:flutter/material.dart';
+import 'dart:async';
+
 import '/auth/firebase_auth/auth_util.dart';
-import '/backend/backend.dart';
 import '/components/day_box_widget.dart';
 import '/components/kpi_card_widget.dart';
 import '/components/notification_item_widget.dart';
@@ -19,8 +20,7 @@ import '/components/quote_row_widget.dart';
 import '/components/status_pill_widget.dart';
 import '/components/step_bar2_widget.dart';
 import '/components/summary_row_widget.dart';
-import '/flutter_flow/flutter_flow_theme.dart';
-import '/flutter_flow/flutter_flow_util.dart';
+import '/custom_code/widgets/fotos_cotizacion_cadisa.dart';
 
 class FlujoSolicitudes extends StatelessWidget {
   const FlujoSolicitudes({
@@ -402,6 +402,38 @@ class _Cupo {
   final String franja;
 }
 
+Stream<QuerySnapshot<Map<String, dynamic>>> _franjasDisponibles(DateTime hoy) =>
+    FirebaseFirestore.instance
+        .collection('disponibilidad')
+        .where('inicio', isGreaterThan: Timestamp.now())
+        .where('inicio',
+            isLessThan:
+                Timestamp.fromDate(hoy.add(const Duration(days: 14, hours: 6))))
+        .orderBy('inicio')
+        .snapshots();
+
+List<_Cupo> _leerCupos(QuerySnapshot<Map<String, dynamic>>? snapshot) {
+  final ahora = DateTime.now();
+  final cupos = <_Cupo>[];
+  for (final doc in snapshot?.docs ?? []) {
+    final datos = doc.data();
+    final inicio = datos['inicio'];
+    final franja = datos['franja'];
+    if (datos['disponible'] != true ||
+        inicio is! Timestamp ||
+        (franja != 'manana' && franja != 'tarde')) continue;
+    final fecha = inicio.toDate();
+    if (fecha.isAfter(ahora) &&
+        _diaCostaRica(fecha).weekday != DateTime.sunday) {
+      cupos.add(_Cupo(doc.id, fecha, franja as String));
+    }
+  }
+  return cupos;
+}
+
+String _claveFranja(DateTime fecha, String franja) =>
+    '${_diaCostaRica(fecha).millisecondsSinceEpoch}-$franja';
+
 class _Agenda extends StatefulWidget {
   const _Agenda();
 
@@ -411,6 +443,7 @@ class _Agenda extends StatefulWidget {
 
 class _AgendaState extends State<_Agenda> {
   final _borrador = FFAppState().borradorAgenda;
+  final _fotos = tomarFotosBorradorCadisa(currentUserUid);
   final _db = FirebaseFirestore.instance;
   final _hoy = _diaCostaRica(DateTime.now());
   late Stream<QuerySnapshot<Map<String, dynamic>>> _cupos;
@@ -444,36 +477,7 @@ class _AgendaState extends State<_Agenda> {
   }
 
   void _cargarCupos() {
-    final ahora = DateTime.now().toUtc();
-    final fin = _hoy.add(const Duration(days: 14, hours: 6));
-    _cupos = _db
-        .collection('disponibilidad')
-        .where('inicio', isGreaterThan: Timestamp.fromDate(ahora))
-        .where('inicio', isLessThan: Timestamp.fromDate(fin))
-        .orderBy('inicio')
-        .snapshots();
-  }
-
-  List<_Cupo> _leerCupos(QuerySnapshot<Map<String, dynamic>>? snapshot) {
-    final ahora = DateTime.now();
-    final cupos = <_Cupo>[];
-    for (final doc
-        in snapshot?.docs ?? <QueryDocumentSnapshot<Map<String, dynamic>>>[]) {
-      final datos = doc.data();
-      final inicio = datos['inicio'];
-      final franja = datos['franja'];
-      if (datos['disponible'] != true ||
-          inicio is! Timestamp ||
-          (franja != 'manana' && franja != 'tarde')) {
-        continue;
-      }
-      final fecha = inicio.toDate();
-      if (fecha.isAfter(ahora) &&
-          _diaCostaRica(fecha).weekday != DateTime.sunday) {
-        cupos.add(_Cupo(doc.id, fecha, franja as String));
-      }
-    }
-    return cupos;
+    _cupos = _franjasDisponibles(_hoy);
   }
 
   Future<void> _enviar(_Cupo cupo) async {
@@ -490,6 +494,11 @@ class _AgendaState extends State<_Agenda> {
     });
     try {
       try {
+        final adjuntos = await guardarFotosSolicitudCadisa(
+          usuario.id,
+          solicitud.id,
+          _fotos,
+        );
         await solicitud.set({
           'codigo': codigo,
           'userRef': usuario,
@@ -499,7 +508,8 @@ class _AgendaState extends State<_Agenda> {
           'areaCantidad': _borrador.areaCantidad,
           'direccion': _borrador.direccion.trim(),
           'detalles': _borrador.detalles.trim(),
-          'fotos': List<String>.of(_borrador.fotos),
+          'fotos': adjuntos,
+          if (adjuntos.isNotEmpty) 'fotosPropietario': usuario.id,
           'cupoId': cupo.id,
           'fechaPreferida': Timestamp.fromDate(cupo.inicio),
           'franja': cupo.franja,
@@ -529,8 +539,9 @@ class _AgendaState extends State<_Agenda> {
     } on FirebaseException {
       if (mounted) {
         setState(
-          () => _error =
-              'No se pudo enviar. Verificá tu conexión y elegí un cupo disponible.',
+          () => _error = _fotos.isEmpty
+              ? 'No se pudo enviar. Verificá tu conexión y elegí un cupo disponible.'
+              : 'No se pudo enviar con las fotos. Reintentá o volvé al formulario para revisarlas.',
         );
       }
     } finally {
@@ -785,11 +796,27 @@ class _SolicitudesState extends State<_Solicitudes> {
   bool _historial = false;
   String _filtro = 'Todas';
   Stream<QuerySnapshot<Map<String, dynamic>>>? _solicitudes;
+  Stream<QuerySnapshot<Map<String, dynamic>>>? _lecturas;
+  final _leidasEnSesion = <String>{};
+  Timer? _relojAvisos;
+  late final _calificaciones =
+      FirebaseFirestore.instance.collection('calificaciones').snapshots();
 
   @override
   void initState() {
     super.initState();
     _cargar();
+    if (widget.avisos) {
+      _relojAvisos = Timer.periodic(const Duration(minutes: 1), (_) {
+        setState(() {});
+      });
+    }
+  }
+
+  @override
+  void dispose() {
+    _relojAvisos?.cancel();
+    super.dispose();
   }
 
   void _cargar() {
@@ -799,6 +826,11 @@ class _SolicitudesState extends State<_Solicitudes> {
       _solicitudes = widget.admin
           ? coleccion.snapshots()
           : coleccion.where('userRef', isEqualTo: usuario).snapshots();
+      if (widget.avisos) {
+        _lecturas = _notificaciones
+            .where('usuarioId', isEqualTo: usuario.id)
+            .snapshots();
+      }
     }
   }
 
@@ -872,16 +904,8 @@ class _SolicitudesState extends State<_Solicitudes> {
   }
 
   bool _mostrar(Map<String, dynamic> datos) {
-    if (widget.avisos) return datos['cotizadaEn'] is Timestamp;
     if (widget.admin) return _filtro == 'Todas' || datos['estado'] == _filtro;
     return _cerradas.contains(datos['estado']) == _historial;
-  }
-
-  int _orden(Map<String, dynamic> datos) {
-    final enviada = datos['cotizadaEn'];
-    return widget.avisos && enviada is Timestamp
-        ? enviada.millisecondsSinceEpoch
-        : _creada(datos);
   }
 
   Widget _indicadores(List<QueryDocumentSnapshot<Map<String, dynamic>>> items) {
@@ -891,8 +915,7 @@ class _SolicitudesState extends State<_Solicitudes> {
     final fin = lunes.add(const Duration(days: 7));
     var porCotizar = 0;
     var citas = 0;
-    var suma = 0.0;
-    var calificadas = 0;
+    final anteriores = <String, num>{};
     for (final item in items) {
       final datos = item.data();
       if (datos['estado'] == 'En revisión') porCotizar++;
@@ -903,12 +926,9 @@ class _SolicitudesState extends State<_Solicitudes> {
       }
       final estrellas = datos['estrellas'];
       if (estrellas is num && estrellas >= 1 && estrellas <= 5) {
-        suma += estrellas;
-        calificadas++;
+        anteriores[item.id] = estrellas;
       }
     }
-    final promedio =
-        calificadas == 0 ? '–' : (suma / calificadas).toStringAsFixed(1);
     return Padding(
       padding: const EdgeInsets.fromLTRB(20, 12, 20, 4),
       child: Row(
@@ -930,10 +950,27 @@ class _SolicitudesState extends State<_Solicitudes> {
           ),
           const SizedBox(width: 10),
           Expanded(
-            child: KpiCardWidget(
-              accentColor: tema.secondary,
-              value: promedio,
-              label: 'Calificación',
+            child: StreamBuilder<QuerySnapshot<Map<String, dynamic>>>(
+              stream: _calificaciones,
+              builder: (context, snapshot) {
+                final puntajes = Map<String, num>.of(anteriores);
+                for (final doc in snapshot.data?.docs ?? []) {
+                  final estrellas = doc.data()['estrellas'];
+                  if (estrellas is int && estrellas >= 1 && estrellas <= 5) {
+                    puntajes[doc.id] = estrellas;
+                  }
+                }
+                final suma = puntajes.values
+                    .fold<num>(0, (total, valor) => total + valor);
+                final promedio = puntajes.isEmpty
+                    ? '–'
+                    : (suma / puntajes.length).toStringAsFixed(1);
+                return KpiCardWidget(
+                  accentColor: tema.secondary,
+                  value: promedio,
+                  label: 'Calificación',
+                );
+              },
             ),
           ),
         ],
@@ -953,6 +990,7 @@ class _SolicitudesState extends State<_Solicitudes> {
             'En revisión': 'Por cotizar',
             'Cotización lista': 'Cotizadas',
             'Confirmada': 'Confirmadas',
+            'Finalizada': 'Finalizadas',
           }.entries)
             Padding(
               padding: const EdgeInsets.only(right: 8),
@@ -1086,43 +1124,133 @@ class _SolicitudesState extends State<_Solicitudes> {
     );
   }
 
-  Widget _aviso(
+  CollectionReference<Map<String, dynamic>> get _notificaciones =>
+      FirebaseFirestore.instance.collection('notificaciones');
+
+  Iterable<_AvisoSolicitud> _avisos(
     QueryDocumentSnapshot<Map<String, dynamic>> solicitud,
-    String servicio,
-  ) {
-    final tema = FlutterFlowTheme.of(context);
+    DateTime ahora,
+  ) sync* {
     final datos = solicitud.data();
-    final estado = datos['estado']?.toString() ?? '';
+    final cotizada = datos['cotizadaEn'];
+    final respondida = datos['respondidaEn'];
+    final rechazada = datos['estado'] == 'Rechazada' ||
+        (datos['estado'] == 'Cancelada' && datos['gestionadaEn'] == null);
+    if (cotizada is Timestamp) {
+      yield _AvisoSolicitud(solicitud, 'cotizacion', cotizada.toDate());
+    }
+    if (respondida is Timestamp && !rechazada) {
+      yield _AvisoSolicitud(solicitud, 'confirmacion', respondida.toDate());
+    }
+    final fecha = datos['fechaPreferida'];
+    if (fecha is Timestamp &&
+        const {'Confirmada', 'En proceso', 'Finalizada'}
+            .contains(datos['estado'])) {
+      final inicio = fecha.toDate();
+      final desde = inicio.subtract(const Duration(hours: 24));
+      final gestionada = datos['gestionadaEn'];
+      final programada = gestionada is Timestamp ? gestionada : respondida;
+      final programadaEn = programada is Timestamp ? programada.toDate() : null;
+      final recordatorio = programadaEn != null && programadaEn.isAfter(desde)
+          ? programadaEn
+          : desde;
+      if (!recordatorio.isAfter(ahora) &&
+          recordatorio.isBefore(inicio) &&
+          (programadaEn != null || inicio.isAfter(ahora))) {
+        yield _AvisoSolicitud(
+          solicitud,
+          'recordatorio_${fecha.millisecondsSinceEpoch}',
+          recordatorio,
+        );
+      }
+    }
+  }
+
+  Future<void> _guardarLectura(_AvisoSolicitud aviso, String id) async {
+    try {
+      await _notificaciones.doc(id).set({
+        'usuarioId': currentUserUid,
+        'solicitudId': aviso.solicitud.id,
+        'evento': aviso.evento,
+        'leidaEn': FieldValue.serverTimestamp(),
+      });
+    } on FirebaseException {
+      // El detalle sigue disponible si falla la sincronización de la lectura.
+    }
+  }
+
+  Widget _aviso(_AvisoSolicitud aviso, String servicio, Set<String> leidas) {
+    final tema = FlutterFlowTheme.of(context);
+    final datos = aviso.solicitud.data();
     final codigo = datos['codigo']?.toString() ?? '';
-    final (titulo, cuerpo, icono) = switch (estado) {
-      'Confirmada' => (
+    final id = '${currentUserUid}_${aviso.solicitud.id}_${aviso.evento}';
+    final (titulo, cuerpo, icono) = switch (aviso.evento) {
+      'confirmacion' => (
           'Cita confirmada',
-          '$codigo · ${_fechaSolicitud(datos)}. Te avisaremos la cuadrilla asignada.',
+          '$codigo · Revisá los datos de la cita.',
           Icons.event_available_outlined,
         ),
-      'Cancelada' => (
-          'Cotización rechazada',
-          '$codigo · $servicio. Podés crear una nueva solicitud cuando quieras.',
-          Icons.event_busy_outlined,
-        ),
-      _ => (
+      'cotizacion' => (
           'Tu cotización está lista',
-          '$codigo · $servicio por ${_colones(datos['total'])}. Revisala y confirmá.',
+          '$codigo · $servicio por ${_colones(datos['total'])}.',
           Icons.request_quote_outlined,
         ),
+      _ => (
+          'Recordatorio de servicio',
+          '$codigo · ${_fechaSolicitud(datos)}.',
+          Icons.alarm_outlined,
+        ),
     };
-    final enviada = datos['cotizadaEn'];
     return InkWell(
       borderRadius: BorderRadius.circular(16),
-      onTap: () => _abrirDetalle(solicitud, servicio),
+      onTap: () {
+        if (!leidas.contains(id) && _leidasEnSesion.add(id)) {
+          setState(() {});
+          unawaited(_guardarLectura(aviso, id));
+        }
+        _abrirDetalle(aviso.solicitud, servicio);
+      },
       child: NotificationItemWidget(
-        unread: estado == 'Cotización lista',
+        unread: !leidas.contains(id) && !_leidasEnSesion.contains(id),
         iconColor: _fondoAzul,
         icon: Icon(icono, color: tema.primary, size: 20),
         title: titulo,
         body: cuerpo,
-        time: enviada is Timestamp ? _hace(enviada.toDate()) : '',
+        time: _hace(aviso.fecha),
       ),
+    );
+  }
+
+  Widget _bandeja(
+      List<QueryDocumentSnapshot<Map<String, dynamic>>> solicitudes) {
+    final ahora = DateTime.now();
+    final avisos = solicitudes.expand((doc) => _avisos(doc, ahora)).toList()
+      ..sort((a, b) => b.fecha.compareTo(a.fecha));
+    if (avisos.isEmpty) {
+      return Center(child: _textoChico(context, 'Todavía no hay avisos.'));
+    }
+    return StreamBuilder<QuerySnapshot<Map<String, dynamic>>>(
+      stream: _lecturas,
+      builder: (context, snapshot) {
+        final leidas = <String>{
+          for (final doc in snapshot.data?.docs ??
+              const <QueryDocumentSnapshot<Map<String, dynamic>>>[])
+            doc.id,
+        };
+        return ListView.separated(
+          padding: const EdgeInsets.fromLTRB(20, 12, 20, 20),
+          itemCount: avisos.length,
+          separatorBuilder: (_, __) => const SizedBox(height: 10),
+          itemBuilder: (context, index) {
+            final aviso = avisos[index];
+            return FutureBuilder<String>(
+              future: _tituloServicio(aviso.solicitud.data()),
+              builder: (context, titulo) =>
+                  _aviso(aviso, titulo.data ?? 'Servicio', leidas),
+            );
+          },
+        );
+      },
     );
   }
 
@@ -1164,17 +1292,16 @@ class _SolicitudesState extends State<_Solicitudes> {
                 return const Center(child: CircularProgressIndicator());
               }
               final todos = snapshot.data!.docs;
+              if (widget.avisos) return _bandeja(todos);
               final items = todos.where((doc) => _mostrar(doc.data())).toList()
                 ..sort(
-                  (a, b) => _orden(b.data()).compareTo(_orden(a.data())),
+                  (a, b) => _creada(b.data()).compareTo(_creada(a.data())),
                 );
-              final vacio = widget.avisos
-                  ? 'Todavía no hay avisos de cotizaciones.'
-                  : widget.admin
-                      ? 'No hay solicitudes para este filtro.'
-                      : _historial
-                          ? 'Todavía no hay solicitudes en el historial.'
-                          : 'No tenés solicitudes activas.';
+              final vacio = widget.admin
+                  ? 'No hay solicitudes para este filtro.'
+                  : _historial
+                      ? 'Todavía no hay solicitudes en el historial.'
+                      : 'No tenés solicitudes activas.';
               return Column(
                 children: [
                   if (widget.admin) _indicadores(todos),
@@ -1203,13 +1330,8 @@ class _SolicitudesState extends State<_Solicitudes> {
                               final servicio =
                                   nombres.data?.first ?? 'Servicio';
                               final cliente = nombres.data?.last ?? '';
-                              return widget.avisos
-                                  ? _aviso(solicitud, servicio)
-                                  : _tarjetaSolicitud(
-                                      solicitud,
-                                      servicio,
-                                      cliente,
-                                    );
+                              return _tarjetaSolicitud(
+                                  solicitud, servicio, cliente);
                             },
                           );
                         },
@@ -1226,6 +1348,14 @@ class _SolicitudesState extends State<_Solicitudes> {
 }
 
 // Detalle de una solicitud: avance, datos, cotización y respuesta del cliente.
+class _AvisoSolicitud {
+  const _AvisoSolicitud(this.solicitud, this.evento, this.fecha);
+
+  final QueryDocumentSnapshot<Map<String, dynamic>> solicitud;
+  final String evento;
+  final DateTime fecha;
+}
+
 class _DetalleSolicitud extends StatelessWidget {
   const _DetalleSolicitud({
     required this.solicitud,
@@ -1297,6 +1427,7 @@ class _DetalleSolicitud extends StatelessWidget {
     final nota = datos['notaAdmin']?.toString() ?? '';
     final vence = datos['venceEn'];
     final fecha = datos['fechaPreferida'];
+    final cuadrilla = datos['cuadrillaNombre'];
     return SingleChildScrollView(
       padding: const EdgeInsets.fromLTRB(20, 20, 20, 28),
       child: Column(
@@ -1355,6 +1486,34 @@ class _DetalleSolicitud extends StatelessWidget {
               ],
             ),
           ),
+          if (datos['userRef'] case final DocumentReference cliente)
+            FotosSolicitudCadisa(
+              uid: cliente.id,
+              solicitud: solicitud.id,
+              archivos: datos['fotos'],
+            ),
+          if (cuadrilla is String) ...[
+            _titulo(context, 'Equipo asignado'),
+            _tarjeta(
+              context,
+              _filaDato(
+                context,
+                Icons.groups_outlined,
+                cuadrilla,
+                "${datos['cuadrillaEncargado']} · ${datos['cuadrillaTecnicos']} técnicos · Placa ${datos['cuadrillaPlaca']}",
+              ),
+            ),
+          ] else if (estado == 'Confirmada' &&
+              fecha is Timestamp &&
+              franja is String)
+            if (admin)
+              _SelectorCuadrilla(
+                solicitud: solicitud.reference,
+                fecha: fecha,
+                franja: franja,
+              )
+            else
+              _titulo(context, 'Equipo pendiente de asignación'),
           if (datos['cotizadaEn'] is Timestamp) ...[
             _titulo(context, 'Cotización'),
             _tarjeta(
@@ -1397,8 +1556,604 @@ class _DetalleSolicitud extends StatelessWidget {
           ],
           if (!admin && estado == 'Cotización lista')
             _RespuestaCotizacion(solicitud: solicitud),
+          if (!admin && _puedeGestionarCita(datos))
+            _GestionCita(solicitud: solicitud),
+          if (admin && _puedeFinalizar(datos))
+            _FinalizarServicio(solicitud: solicitud.reference),
+          if (!admin && estado == 'Finalizada')
+            _CalificacionEnDetalle(solicitudId: solicitud.id, titulo: titulo),
         ],
       ),
+    );
+  }
+}
+
+bool _puedeFinalizar(Map<String, dynamic> cita) {
+  final fecha = cita['fechaPreferida'];
+  return (cita['estado'] == 'Confirmada' || cita['estado'] == 'En proceso') &&
+      cita['cuadrillaId'] is String &&
+      fecha is Timestamp &&
+      !fecha.toDate().isAfter(DateTime.now());
+}
+
+class _FinalizarServicio extends StatefulWidget {
+  const _FinalizarServicio({required this.solicitud});
+
+  final DocumentReference<Map<String, dynamic>> solicitud;
+
+  @override
+  State<_FinalizarServicio> createState() => _FinalizarServicioState();
+}
+
+class _FinalizarServicioState extends State<_FinalizarServicio> {
+  bool _guardando = false;
+  String? _error;
+
+  Future<void> _confirmar() async {
+    final aceptar = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('¿Finalizar el servicio?'),
+        content: const Text(
+            'El cliente podrá calificar el servicio desde su historial.'),
+        actions: [
+          TextButton(
+              onPressed: () => Navigator.pop(context, false),
+              child: const Text('Volver')),
+          FilledButton(
+              onPressed: () => Navigator.pop(context, true),
+              child: const Text('Finalizar')),
+        ],
+      ),
+    );
+    if (!mounted || aceptar != true || _guardando) return;
+    setState(() {
+      _guardando = true;
+      _error = null;
+    });
+    try {
+      await widget.solicitud.update({
+        'estado': 'Finalizada',
+        'finalizadaEn': FieldValue.serverTimestamp(),
+      });
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Servicio finalizado.')),
+      );
+      Navigator.pop(context);
+    } on FirebaseException {
+      if (mounted)
+        setState(() => _error =
+            'No se pudo finalizar. Revisá el estado actual del servicio.');
+    } finally {
+      if (mounted) setState(() => _guardando = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) => Padding(
+        padding: const EdgeInsets.only(top: 16),
+        child: Column(
+          children: [
+            if (_error != null) _mensajeError(context, _error!),
+            _botonPrincipal(
+              context,
+              _guardando ? 'Finalizando…' : 'Finalizar servicio',
+              _guardando ? null : _confirmar,
+            ),
+          ],
+        ),
+      );
+}
+
+class _CalificacionEnDetalle extends StatefulWidget {
+  const _CalificacionEnDetalle(
+      {required this.solicitudId, required this.titulo});
+
+  final String solicitudId;
+  final String titulo;
+
+  @override
+  State<_CalificacionEnDetalle> createState() => _CalificacionEnDetalleState();
+}
+
+class _CalificacionEnDetalleState extends State<_CalificacionEnDetalle> {
+  late final _calificacion = FirebaseFirestore.instance
+      .collection('calificaciones')
+      .doc(widget.solicitudId)
+      .snapshots();
+
+  @override
+  Widget build(BuildContext context) =>
+      StreamBuilder<DocumentSnapshot<Map<String, dynamic>>>(
+        stream: _calificacion,
+        builder: (context, snapshot) {
+          if (snapshot.hasError)
+            return _mensajeError(
+                context, 'No se pudo consultar la calificación.');
+          if (!snapshot.hasData) return const LinearProgressIndicator();
+          final datos = snapshot.data?.data();
+          if (datos != null) {
+            final estrellas = datos['estrellas'];
+            return Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                _titulo(context, 'Tu calificación'),
+                _tarjeta(
+                  context,
+                  _filaDato(
+                      context, Icons.star, 'Estrellas', '$estrellas de 5'),
+                ),
+              ],
+            );
+          }
+          return Padding(
+            padding: const EdgeInsets.only(top: 16),
+            child: _botonPrincipal(
+              context,
+              'Calificar servicio',
+              () => Navigator.push<void>(
+                  context,
+                  MaterialPageRoute(
+                    builder: (_) => CalificacionServicioCadisa(
+                      solicitudId: widget.solicitudId,
+                      titulo: widget.titulo,
+                    ),
+                  )),
+            ),
+          );
+        },
+      );
+}
+
+bool _puedeGestionarCita(Map<String, dynamic> cita) {
+  final fecha = cita['fechaPreferida'];
+  return cita['estado'] == 'Confirmada' &&
+      fecha is Timestamp &&
+      !DateTime.now()
+          .isAfter(fecha.toDate().subtract(const Duration(hours: 24)));
+}
+
+class _GestionCita extends StatefulWidget {
+  const _GestionCita({required this.solicitud});
+
+  final QueryDocumentSnapshot<Map<String, dynamic>> solicitud;
+
+  @override
+  State<_GestionCita> createState() => _GestionCitaState();
+}
+
+class _GestionCitaState extends State<_GestionCita> {
+  bool _guardando = false;
+  String? _error;
+
+  Future<void> _guardar(_Cupo? cupo) async {
+    final db = FirebaseFirestore.instance;
+    final ref = widget.solicitud.reference;
+    final original = widget.solicitud.data();
+    await db.runTransaction((transaccion) async {
+      final actual = (await transaccion.get(ref)).data();
+      if (actual == null || !_puedeGestionarCita(actual)) {
+        throw StateError(
+            'Solo podés cambiar una cita confirmada hasta 24 horas antes.');
+      }
+      if (actual['fechaPreferida'] != original['fechaPreferida'] ||
+          actual['franja'] != original['franja']) {
+        throw StateError('La cita cambió. Volvé a abrir el detalle.');
+      }
+      final fecha = (actual['fechaPreferida'] as Timestamp).toDate();
+      final franja = _claveFranja(fecha, actual['franja'] as String);
+      if (cupo != null) {
+        final disponible = (await transaccion.get(
+          db.collection('disponibilidad').doc(cupo.id),
+        ))
+            .data();
+        if (disponible == null ||
+            disponible['disponible'] != true ||
+            disponible['inicio'] != Timestamp.fromDate(cupo.inicio) ||
+            disponible['franja'] != cupo.franja ||
+            !cupo.inicio.isAfter(DateTime.now()) ||
+            _claveFranja(cupo.inicio, cupo.franja) == franja) {
+          throw StateError('Esa franja ya no está disponible. Elegí otra.');
+        }
+      }
+      final equipo = actual['cuadrillaId'];
+      if (equipo is String) {
+        transaccion.delete(db
+            .collection('cuadrillas')
+            .doc(equipo)
+            .collection('reservas')
+            .doc(franja));
+      }
+      transaccion.update(ref, {
+        'gestionadaEn': FieldValue.serverTimestamp(),
+        if (cupo == null) 'estado': 'Cancelada',
+        if (cupo != null) ...{
+          'fechaPreferida': Timestamp.fromDate(cupo.inicio),
+          'franja': cupo.franja,
+          'cupoId': cupo.id,
+        },
+        for (final campo in const [
+          'cuadrillaId',
+          'cuadrillaNombre',
+          'cuadrillaEncargado',
+          'cuadrillaTecnicos',
+          'cuadrillaPlaca',
+          'asignadaEn',
+        ])
+          if (actual.containsKey(campo)) campo: FieldValue.delete(),
+      });
+    });
+  }
+
+  void _mostrarResultado(String mensaje) {
+    ScaffoldMessenger.of(context)
+        .showSnackBar(SnackBar(content: Text(mensaje)));
+    Navigator.pop(context);
+  }
+
+  Future<void> _cancelar() async {
+    final confirmar = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('¿Cancelar esta cita?'),
+        content: const Text(
+            'La cita se moverá a Historial y liberará la cuadrilla asignada.'),
+        actions: [
+          TextButton(
+              onPressed: () => Navigator.pop(context, false),
+              child: const Text('Volver')),
+          TextButton(
+              onPressed: () => Navigator.pop(context, true),
+              child: const Text('Sí, cancelar')),
+        ],
+      ),
+    );
+    if (!mounted || confirmar != true || _guardando) return;
+    setState(() {
+      _guardando = true;
+      _error = null;
+    });
+    try {
+      await _guardar(null);
+      if (mounted) _mostrarResultado('Cita cancelada.');
+    } on StateError catch (error) {
+      if (mounted) setState(() => _error = error.message);
+    } on FirebaseException {
+      if (mounted)
+        setState(() => _error =
+            'No se pudo cancelar. Revisá el estado de la cita e intentá de nuevo.');
+    } finally {
+      if (mounted) setState(() => _guardando = false);
+    }
+  }
+
+  Future<void> _reprogramar() async {
+    final datos = widget.solicitud.data();
+    final franja = _claveFranja(
+      (datos['fechaPreferida'] as Timestamp).toDate(),
+      datos['franja'] as String,
+    );
+    final guardada = await Navigator.push<bool>(
+      context,
+      MaterialPageRoute(
+          builder: (_) => _ReprogramarCita(
+                franjaActual: franja,
+                guardar: _guardar,
+              )),
+    );
+    if (mounted && guardada == true) _mostrarResultado('Cita reprogramada.');
+  }
+
+  @override
+  Widget build(BuildContext context) => Column(
+        children: [
+          if (_error != null) _mensajeError(context, _error!),
+          const SizedBox(height: 16),
+          Row(
+            children: [
+              Expanded(
+                  child: OutlinedButton(
+                onPressed: _guardando ? null : _cancelar,
+                child: const Text('Cancelar cita'),
+              )),
+              const SizedBox(width: 8),
+              Expanded(
+                  child: _botonPrincipal(
+                context,
+                'Reprogramar',
+                _guardando ? null : _reprogramar,
+              )),
+            ],
+          ),
+        ],
+      );
+}
+
+class _ReprogramarCita extends StatefulWidget {
+  const _ReprogramarCita({required this.franjaActual, required this.guardar});
+
+  final String franjaActual;
+  final Future<void> Function(_Cupo) guardar;
+
+  @override
+  State<_ReprogramarCita> createState() => _ReprogramarCitaState();
+}
+
+class _ReprogramarCitaState extends State<_ReprogramarCita> {
+  late final _franjas = _franjasDisponibles(_diaCostaRica(DateTime.now()));
+  DateTime? _dia;
+  String? _seleccion;
+  bool _guardando = false;
+  String? _error;
+
+  Future<void> _confirmar(_Cupo cupo) async {
+    if (_guardando) return;
+    setState(() {
+      _guardando = true;
+      _error = null;
+    });
+    try {
+      await widget.guardar(cupo);
+      if (mounted) Navigator.pop(context, true);
+    } on StateError catch (error) {
+      if (mounted) setState(() => _error = error.message);
+    } on FirebaseException {
+      if (mounted)
+        setState(() => _error =
+            'No se pudo reprogramar. Revisá la disponibilidad e intentá de nuevo.');
+    } finally {
+      if (mounted) setState(() => _guardando = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) => Scaffold(
+        backgroundColor: FlutterFlowTheme.of(context).primaryBackground,
+        appBar: AppBar(title: const Text('Reprogramar cita')),
+        body: SafeArea(
+          child: StreamBuilder<QuerySnapshot<Map<String, dynamic>>>(
+            stream: _franjas,
+            builder: (context, datos) {
+              if (datos.hasError)
+                return const Center(
+                    child: Text('No se pudo consultar la disponibilidad.'));
+              if (!datos.hasData)
+                return const Center(child: CircularProgressIndicator());
+              final porDia = <DateTime, List<_Cupo>>{};
+              for (final cupo in _leerCupos(datos.data)) {
+                if (_claveFranja(cupo.inicio, cupo.franja) !=
+                    widget.franjaActual) {
+                  (porDia[_diaCostaRica(cupo.inicio)] ??= []).add(cupo);
+                }
+              }
+              final franjas = porDia[_dia] ?? const <_Cupo>[];
+              final seleccionado =
+                  franjas.where((cupo) => cupo.id == _seleccion).firstOrNull;
+              return ListView(
+                padding: const EdgeInsets.all(20),
+                children: [
+                  _tarjeta(
+                      context,
+                      const Text(
+                          'Podés reprogramar hasta 24 horas antes. CADISA asignará una cuadrilla para la nueva fecha.')),
+                  _titulo(context, 'Fecha disponible'),
+                  if (porDia.isEmpty)
+                    const Text('No hay otras fechas disponibles.'),
+                  Wrap(
+                    spacing: 8,
+                    runSpacing: 8,
+                    children: [
+                      for (final dia in porDia.keys)
+                        ChoiceChip(
+                          label: Text(_fechaCorta(dia)),
+                          selected: _dia == dia,
+                          onSelected: _guardando
+                              ? null
+                              : (_) => setState(() {
+                                    _dia = dia;
+                                    _seleccion = null;
+                                    _error = null;
+                                  }),
+                        ),
+                    ],
+                  ),
+                  if (franjas.isNotEmpty) _titulo(context, 'Franja horaria'),
+                  for (final cupo in franjas)
+                    ChoiceChip(
+                      label: Text(_horario(cupo.franja)),
+                      selected: seleccionado?.id == cupo.id,
+                      onSelected: _guardando
+                          ? null
+                          : (_) => setState(() {
+                                _seleccion = cupo.id;
+                                _error = null;
+                              }),
+                    ),
+                  if (_error != null) _mensajeError(context, _error!),
+                  const SizedBox(height: 20),
+                  _botonPrincipal(
+                    context,
+                    _guardando ? 'Guardando…' : 'Confirmar nueva fecha',
+                    seleccionado == null || _guardando
+                        ? null
+                        : () => _confirmar(seleccionado),
+                  ),
+                ],
+              );
+            },
+          ),
+        ),
+      );
+}
+
+class _SelectorCuadrilla extends StatefulWidget {
+  const _SelectorCuadrilla({
+    required this.solicitud,
+    required this.fecha,
+    required this.franja,
+  });
+
+  final DocumentReference<Map<String, dynamic>> solicitud;
+  final Timestamp fecha;
+  final String franja;
+
+  @override
+  State<_SelectorCuadrilla> createState() => _SelectorCuadrillaState();
+}
+
+class _SelectorCuadrillaState extends State<_SelectorCuadrilla> {
+  late final _equipos = FirebaseFirestore.instance
+      .collection('cuadrillas')
+      .where('activa', isEqualTo: true)
+      .snapshots();
+  late final _franjaId = _claveFranja(widget.fecha.toDate(), widget.franja);
+  final _reservas = <String, Stream<DocumentSnapshot<Map<String, dynamic>>>>{};
+  bool _guardando = false;
+
+  DocumentReference<Map<String, dynamic>> _reserva(
+    DocumentReference<Map<String, dynamic>> equipo,
+  ) =>
+      equipo.collection('reservas').doc(_franjaId);
+
+  Future<void> _asignar(
+    DocumentReference<Map<String, dynamic>> equipo,
+    String nombre,
+  ) async {
+    final aceptar = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('¿Asignar esta cuadrilla?'),
+        content: Text(
+            '$nombre atenderá la solicitud en la fecha y franja indicadas.'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context, false),
+            child: const Text('Volver'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(context, true),
+            child: const Text('Asignar'),
+          ),
+        ],
+      ),
+    );
+    if (!mounted || aceptar != true || _guardando) return;
+    setState(() => _guardando = true);
+    try {
+      await FirebaseFirestore.instance.runTransaction((transaccion) async {
+        final solicitud = (await transaccion.get(widget.solicitud)).data();
+        final datos = (await transaccion.get(equipo)).data();
+        final reserva = _reserva(equipo);
+        final ocupada = (await transaccion.get(reserva)).exists;
+        if (solicitud == null ||
+            solicitud['estado'] != 'Confirmada' ||
+            solicitud.containsKey('cuadrillaId') ||
+            solicitud['fechaPreferida'] != widget.fecha ||
+            solicitud['franja'] != widget.franja) {
+          throw StateError('La solicitud cambió. Volvé a abrir el detalle.');
+        }
+        if (datos == null || datos['activa'] != true || ocupada) {
+          throw StateError('La cuadrilla ya no está disponible en esa franja.');
+        }
+        transaccion.set(reserva, {'solicitudId': widget.solicitud.id});
+        transaccion.update(widget.solicitud, {
+          'cuadrillaId': equipo.id,
+          'cuadrillaNombre': datos['nombre'],
+          'cuadrillaEncargado': datos['encargado'],
+          'cuadrillaTecnicos': datos['tecnicos'],
+          'cuadrillaPlaca': datos['placa'],
+          'asignadaEn': FieldValue.serverTimestamp(),
+        });
+      });
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Cuadrilla asignada.')),
+      );
+      Navigator.pop(context);
+    } on StateError catch (error) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text(error.message)),
+      );
+    } on FirebaseException {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+            content:
+                Text('No se pudo asignar la cuadrilla. Volvé a intentarlo.')),
+      );
+    } finally {
+      if (mounted) setState(() => _guardando = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) => Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          _titulo(context, 'Asignar cuadrilla'),
+          StreamBuilder<QuerySnapshot<Map<String, dynamic>>>(
+            stream: _equipos,
+            builder: (context, equipos) {
+              if (equipos.hasError)
+                return const Text('No se pudieron cargar las cuadrillas.');
+              if (!equipos.hasData) return const LinearProgressIndicator();
+              final lista = equipos.data!.docs.where((equipo) {
+                final datos = equipo.data();
+                return datos['nombre'] is String &&
+                    datos['encargado'] is String &&
+                    datos['tecnicos'] is int &&
+                    datos['placa'] is String;
+              }).toList()
+                ..sort((a, b) => (a.data()['nombre'] as String)
+                    .compareTo(b.data()['nombre'] as String));
+              if (lista.isEmpty)
+                return const Text('No hay cuadrillas activas.');
+              return Column(
+                children: [
+                  for (final equipo in lista) _opcion(equipo),
+                ],
+              );
+            },
+          ),
+        ],
+      );
+
+  Widget _opcion(QueryDocumentSnapshot<Map<String, dynamic>> equipo) {
+    final datos = equipo.data();
+    final nombre = datos['nombre'] as String;
+    return StreamBuilder<DocumentSnapshot<Map<String, dynamic>>>(
+      stream: _reservas.putIfAbsent(
+        equipo.id,
+        () =>
+            _reserva(equipo.reference).snapshots(includeMetadataChanges: true),
+      ),
+      builder: (context, reserva) {
+        final ocupada = reserva.data?.exists ?? false;
+        final consultando = reserva.data?.metadata.isFromCache ?? true;
+        final disponible = !consultando && !reserva.hasError && !ocupada;
+        final estado = reserva.hasError
+            ? 'Sin confirmar'
+            : ocupada
+                ? 'Ocupada'
+                : consultando
+                    ? 'Consultando'
+                    : 'Disponible';
+        return _tarjeta(
+          context,
+          ListTile(
+            contentPadding: EdgeInsets.zero,
+            leading: const Icon(Icons.groups_outlined),
+            title: Text(nombre),
+            subtitle: Text("${datos['encargado']} · $estado"),
+            trailing: disponible ? const Icon(Icons.chevron_right) : null,
+            onTap: disponible && !_guardando
+                ? () => _asignar(equipo.reference, nombre)
+                : null,
+          ),
+        );
+      },
     );
   }
 }
@@ -1561,6 +2316,12 @@ class _FormularioCotizacionState extends State<_FormularioCotizacion> {
               ],
             ),
           ),
+          if (datos['userRef'] case final DocumentReference cliente)
+            FotosSolicitudCadisa(
+              uid: cliente.id,
+              solicitud: widget.solicitud.id,
+              archivos: datos['fotos'],
+            ),
           _titulo(context, 'Monto del servicio (sin IVA)'),
           TextField(
             controller: _monto,

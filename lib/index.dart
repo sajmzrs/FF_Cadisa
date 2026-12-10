@@ -23,3 +23,6 @@ export '/detalle_solicitud/detalle_solicitud_widget.dart'
     show DetalleSolicitudWidget;
 export '/recuperar_contrasena/recuperar_contrasena_widget.dart'
     show RecuperarContrasenaWidget;
+export '/mis_direcciones/mis_direcciones_widget.dart' show MisDireccionesWidget;
+export '/catalogo_administrativo/catalogo_administrativo_widget.dart'
+    show CatalogoAdministrativoWidget;
