@@ -180,8 +180,13 @@ class _CadisaInput2WidgetState extends State<CadisaInput2Widget> {
                         focusedErrorBorder: InputBorder.none,
                         suffixIcon: InkWell(
                           onTap: () async {
-                            safeSetState(() => _model.passwordFieldVisibility =
-                                !_model.passwordFieldVisibility);
+                            await ffTogglePasswordVisibility(
+                              _model.passwordFieldFocusNode,
+                              _model.passwordFieldTextController,
+                              () => safeSetState(() =>
+                                  _model.passwordFieldVisibility =
+                                      !_model.passwordFieldVisibility),
+                            );
                           },
                           focusNode:
                               _model.passwordFieldPasswordVisibilityFocusNode

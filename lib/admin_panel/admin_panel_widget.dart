@@ -128,8 +128,9 @@ class _AdminPanelWidgetState extends State<AdminPanelWidget> {
                                     color: FlutterFlowTheme.of(context).primary,
                                     size: 24.0,
                                   ),
-                                  onPressed: () {
-                                    print('IconButton pressed ...');
+                                  onPressed: () async {
+                                    context.pushNamed(
+                                        CatalogoAdministrativoWidget.routeName);
                                   },
                                 ),
                                 FlutterFlowIconButton(

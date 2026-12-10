@@ -4,6 +4,31 @@ service firebase.storage {
     match /{allPaths=**} {
       allow read, write: if false;
     }
+    match /solicitudes_fotos/{uid}/{id}/{archivo} {
+      function esDueno() {
+        return request.auth != null && request.auth.uid == uid;
+      }
+
+      function esAdminDeSolicitud() {
+        let solicitud = firestore.get(/databases/(default)/documents/solicitudes/$(id));
+        let perfil = firestore.get(/databases/(default)/documents/users/$(request.auth.uid));
+        return perfil.data.rol == 'admin'
+          && solicitud != null && solicitud.data.fotosPropietario == uid
+          && archivo in solicitud.data.fotos;
+      }
+
+      function rutaValida() {
+        return id.matches('^[A-Za-z0-9]{20}$') && archivo.matches('^[1-5]$');
+      }
+
+      allow get: if rutaValida() && request.auth != null
+        && (esDueno() || esAdminDeSolicitud());
+      allow create, update: if rutaValida() && esDueno()
+        && !firestore.exists(/databases/(default)/documents/solicitudes/$(id))
+        && request.resource.size > 0
+        && request.resource.size <= 5 * 1024 * 1024
+        && request.resource.contentType in ['image/jpeg', 'image/png'];
+    }
     match /users/{userId}/{allPaths=**} {
       allow read: if true;
       allow write: if request.auth.uid == userId;

@@ -306,18 +306,29 @@ class _PerfilWidgetState extends State<PerfilWidget> {
                                   crossAxisAlignment:
                                       CrossAxisAlignment.stretch,
                                   children: [
-                                    wrapWithModel(
-                                      model: _model.menuItemModel1,
-                                      updateCallback: () => safeSetState(() {}),
-                                      child: MenuItemWidget(
-                                        icon: Icon(
-                                          Icons.location_on_outlined,
-                                          color: FlutterFlowTheme.of(context)
-                                              .primary,
-                                          size: 22.0,
+                                    InkWell(
+                                      splashColor: Colors.transparent,
+                                      focusColor: Colors.transparent,
+                                      hoverColor: Colors.transparent,
+                                      highlightColor: Colors.transparent,
+                                      onTap: () async {
+                                        context.pushNamed(
+                                            MisDireccionesWidget.routeName);
+                                      },
+                                      child: wrapWithModel(
+                                        model: _model.menuItemModel1,
+                                        updateCallback: () =>
+                                            safeSetState(() {}),
+                                        child: MenuItemWidget(
+                                          icon: Icon(
+                                            Icons.location_on_outlined,
+                                            color: FlutterFlowTheme.of(context)
+                                                .primary,
+                                            size: 22.0,
+                                          ),
+                                          label: 'Mis direcciones',
+                                          last: false,
                                         ),
-                                        label: 'Mis direcciones',
-                                        last: false,
                                       ),
                                     ),
                                     InkWell(
